@@ -39,7 +39,23 @@ jobs:
           gradle-version: '8.7'
 
       - name: Run unit tests
-        run: gradle testDebugUnitTest
+        run: |
+          gradle testDebugUnitTest --info
+          python3 -c '
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          total = failed = skipped = 0
+          for f in files:
+              r = ET.parse(f).getroot()
+              t = int(r.attrib["tests"])
+              fl = int(r.attrib["failures"]) + int(r.attrib["errors"])
+              sk = int(r.attrib["skipped"])
+              total += t; failed += fl; skipped += sk
+              name = r.attrib["name"]
+              print(f"{name}: tests={t}, failures={fl}, skipped={sk}")
+          print(f"TOTAL: tests={total}, failures={failed}, skipped={skipped}")
+          assert total > 0 and failed == 0 and skipped == 0
+          '
 
       - name: Run Android Lint
         run: gradle lintDebug
@@ -52,6 +68,7 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_PATH"
           ls -lh "$APK_PATH"
+          stat -c "APK bytes: %s" "$APK_PATH"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

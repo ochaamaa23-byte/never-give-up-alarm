@@ -42,6 +42,18 @@
             android:excludeFromRecents="true" />
 
         <activity
+            android:name=".ui.SavedPlacesActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.MapPickerActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.HistoryActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".ui.PermissionsActivity"
             android:exported="false" />
 

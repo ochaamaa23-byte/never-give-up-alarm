@@ -86,4 +86,26 @@ class DeadlineCalculatorTest {
         assertTrue(next.lastEtaIsFallback)
         assertEquals(1500.0, next.travelledMeters, 0.001)
     }
+
+    @Test
+    fun `saved place mode uses route ETA distance instead of distance target`() {
+        val savedSession = baseSession(targetMeters = 1000.0, travelledMeters = 120.0, bufferMinutes = 4)
+            .copy(
+                mode = AlarmMode.SAVED_PLACE,
+                selectedPlaceId = "p1",
+                selectedPlaceName = "Park",
+                selectedPlaceLat = 13.10,
+                selectedPlaceLng = 80.28
+            )
+        val osmEta = RouteEtaResult(
+            distanceMeters = 2500.0,
+            durationMinutes = 30.0,
+            source = EtaSource.OSM_ROUTING,
+            isFallback = false
+        )
+        val next = DeadlineCalculator.onSoundSilenced(savedSession, nowMs = 50_000L, routeEta = osmEta)
+        // 30 min OSM route + 4 min buffer = 34 min
+        assertEquals(34 * 60_000L, next.deadlineMs - 50_000L)
+        assertFalse(next.lastEtaIsFallback)
+    }
 }

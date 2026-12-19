@@ -11,48 +11,92 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.vishwa.neverup.R
+import com.vishwa.neverup.data.ActiveSessionRepository
+import com.vishwa.neverup.data.HistoryRepository
+import com.vishwa.neverup.data.OsrmRouteEtaProvider
+import com.vishwa.neverup.data.RouteEtaProvider
+import com.vishwa.neverup.data.SavedPlacesRepository
 import com.vishwa.neverup.data.SettingsRepository
+import com.vishwa.neverup.domain.ActiveSessionState
 import com.vishwa.neverup.domain.AlarmMode
+import com.vishwa.neverup.domain.ArrivalDetector
+import com.vishwa.neverup.domain.CompletionMethod
+import com.vishwa.neverup.domain.DeadlineCalculator
+import com.vishwa.neverup.domain.EtaSource
+import com.vishwa.neverup.domain.GpsDistanceTracker
+import com.vishwa.neverup.domain.GpsPoint
+import com.vishwa.neverup.domain.GpsStatus
+import com.vishwa.neverup.domain.LatLng
+import com.vishwa.neverup.domain.RouteEtaResult
+import com.vishwa.neverup.domain.SessionHistoryEntry
+import com.vishwa.neverup.location.LocationTracker
 import com.vishwa.neverup.ui.RingActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
- * Foreground service handling active alarm playback, lock-screen alert notification,
- * Android 14 FGS-safe location upgrade, and session lifecycle.
+ * Foreground service coordinating alarm playback, validated GPS path accumulation,
+ * post-100m routing/fallback deadlines, 20m destination arrival confirmation,
+ * and durable session restoration across process death and reboot.
  */
-class RingService : Service(), LocationListener {
+class RingService : Service() {
 
     private val prefs: SharedPreferences by lazy {
         getSharedPreferences(SettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
     }
-    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var activeSessionRepo: ActiveSessionRepository
+    private lateinit var historyRepo: HistoryRepository
+    private lateinit var settingsRepo: SettingsRepository
+    private lateinit var savedPlacesRepo: SavedPlacesRepository
     private lateinit var alarmPlayer: AlarmPlayer
-    private var locationManager: LocationManager? = null
-    private var lastLocation: Location? = null
-    private var uiAttached = false
-    private var locationTrackingStarted = false
+    private lateinit var locationTracker: LocationTracker
+    private val routeEtaProvider: RouteEtaProvider = OsrmRouteEtaProvider()
 
-    private val deadlineCheck = object : Runnable {
+    private val handler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var session: ActiveSessionState? = null
+    private var distanceTracker = GpsDistanceTracker()
+    private val arrivalDetector = ArrivalDetector()
+    private var uiAttached = false
+    private var trackingActive = false
+    private var lastFixAtMs = 0L
+    private var lastGpsPoint: GpsPoint? = null
+
+    private val ticker = object : Runnable {
         override fun run() {
-            val counting = prefs.getBoolean("counting", false)
-            val deadline = prefs.getLong("deadline", 0L)
-            if (counting && System.currentTimeMillis() > deadline) {
-                val walked = prefs.getFloat("walked", 0f)
-                prefs.edit()
-                    .putBoolean("counting", false)
-                    .putFloat("phase_start_walked", walked)
-                    .apply()
-                alarmPlayer.start()
-                updateNotification("Time expired. Alarm ringing again. Keep moving.")
+            val current = session
+            if (current != null) {
+                val now = System.currentTimeMillis()
+                if (current.isCountingDown && now > current.deadlineMs) {
+                    val timedOut = DeadlineCalculator.onTimeoutExpired(current)
+                    session = timedOut
+                    activeSessionRepo.save(timedOut)
+                    alarmPlayer.start()
+                    updateNotification("Time expired. Alarm ringing again. Resume moving.")
+                }
+
+                // Check GPS availability / staleness without inventing distance.
+                if (trackingActive) {
+                    when {
+                        !locationTracker.hasLocationPermission() ->
+                            publishGpsStatus(GpsStatus.PAUSED_PERMISSION_MISSING, null)
+                        !locationTracker.isLocationEnabled() ->
+                            publishGpsStatus(GpsStatus.PAUSED_GPS_DISABLED, null)
+                        lastFixAtMs > 0L && now - lastFixAtMs > STALE_FIX_WARN_MS ->
+                            publishGpsStatus(GpsStatus.STALE_SIGNAL, distanceTracker.lastAccuracyMeters)
+                    }
+                }
             }
             handler.postDelayed(this, 1000L)
         }
@@ -60,23 +104,53 @@ class RingService : Service(), LocationListener {
 
     override fun onCreate() {
         super.onCreate()
+        activeSessionRepo = ActiveSessionRepository(this)
+        historyRepo = HistoryRepository(this)
+        settingsRepo = SettingsRepository(this)
+        savedPlacesRepo = SavedPlacesRepository(this)
         alarmPlayer = AlarmPlayer(this)
+        locationTracker = LocationTracker(
+            context = this,
+            onPoint = ::onGpsPointReceived,
+            onStatusChange = { status -> publishGpsStatus(status, distanceTracker.lastAccuracyMeters) }
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
-                finishAlarm()
+            ACTION_STOP_EMERGENCY -> {
+                completeSession(CompletionMethod.EMERGENCY_WORDS)
                 return START_NOT_STICKY
             }
             ACTION_ATTACH_UI -> {
                 uiAttached = true
+                if (session == null) {
+                    session = activeSessionRepo.load()
+                    restoreTrackerFromSession(session)
+                }
+                if (session == null) {
+                    val emptyNotif = buildNotification(this, "Alarm session ended.")
+                    val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    } else {
+                        0
+                    }
+                    tryStartForeground(emptyNotif, type)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 promoteForegroundAndTrack(ringIfNeeded = false)
                 return START_STICKY
             }
             ACTION_RESTORE -> {
+                beginOrRestoreAlarm(isRestore = true)
+                return START_STICKY
+            }
+            null -> {
+                // Sticky service restarted by OS after process death.
                 beginOrRestoreAlarm(isRestore = true)
                 return START_STICKY
             }
@@ -88,48 +162,92 @@ class RingService : Service(), LocationListener {
     }
 
     private fun beginOrRestoreAlarm(isRestore: Boolean) {
-        WakeLockHolder.acquire(this, 15 * 60_000L)
+        WakeLockHolder.acquire(this, 20 * 60_000L)
         createChannel(this)
 
-        val settings = SettingsRepository(this).load()
+        val now = System.currentTimeMillis()
+        val settings = settingsRepo.load()
+
         if (!isRestore) {
-            prefs.edit()
-                .putBoolean(KEY_SESSION_ACTIVE, true)
-                .putBoolean("counting", false)
-                .putFloat("walked", 0f)
-                .putFloat("phase_start_walked", 0f)
-                .putBoolean("initial_100m_cleared", false)
-                .apply()
-            lastLocation = null
+            // New alarm session always starts at 0.0 m; never add previous day's distance.
+            val places = savedPlacesRepo.list()
+            val chosenPlace = savedPlacesRepo.getById(settings.selectedPlaceId) ?: places.firstOrNull()
+            val fresh = ActiveSessionState(
+                sessionId = UUID.randomUUID().toString(),
+                dateKey = ActiveSessionRepository.dateKeyFor(now),
+                startedAtMs = now,
+                mode = settings.mode,
+                paceMode = settings.paceMode,
+                targetMeters = settings.targetKm * 1000.0,
+                bufferMinutes = settings.bufferMinutes,
+                selectedPlaceId = chosenPlace?.id,
+                selectedPlaceName = chosenPlace?.name,
+                selectedPlaceLat = chosenPlace?.latitude,
+                selectedPlaceLng = chosenPlace?.longitude
+            )
+            session = fresh
+            distanceTracker = GpsDistanceTracker()
+            arrivalDetector.reset()
+            lastFixAtMs = 0L
+            lastGpsPoint = null
+            activeSessionRepo.save(fresh)
 
             if (settings.enabled) {
-                AlarmScheduler.scheduleNext(this, settings, System.currentTimeMillis() + 60_000L)
+                if (settings.repeatDays.isEmpty()) {
+                    settingsRepo.save(settings.copy(enabled = false))
+                    AlarmScheduler.cancel(this)
+                } else {
+                    AlarmScheduler.scheduleNext(this, settings, now + 60_000L)
+                }
             }
-        } else if (!prefs.getBoolean(KEY_SESSION_ACTIVE, false)) {
-            stopSelf()
-            return
+        } else {
+            var existing = activeSessionRepo.load()
+            if (existing == null) {
+                stopSelf()
+                return
+            }
+            if (existing.isCountingDown && now > existing.deadlineMs) {
+                existing = DeadlineCalculator.onTimeoutExpired(existing)
+                activeSessionRepo.save(existing)
+            }
+            session = existing
+            restoreTrackerFromSession(existing)
+            arrivalDetector.reset()
         }
 
+        publishGpsStatus(GpsStatus.SEARCHING, null)
         promoteForegroundAndTrack(ringIfNeeded = true)
 
-        handler.removeCallbacks(deadlineCheck)
-        handler.post(deadlineCheck)
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
 
-        val ringIntent = Intent(this, RingActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        try {
-            startActivity(ringIntent)
-        } catch (_: Exception) {
+        if (!isRestore || session?.isRinging == true) {
+            val ringIntent = Intent(this, RingActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            try {
+                startActivity(ringIntent)
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun promoteForegroundAndTrack(ringIfNeeded: Boolean) {
-        val notification = buildNotification(
-            this,
-            if (alarmPlayer.isPlaying) "Alarm ringing. Move 100 m to silence sound."
-            else "Alarm active. Complete your goal to dismiss."
+    private fun restoreTrackerFromSession(state: ActiveSessionState?) {
+        if (state == null) return
+        distanceTracker = GpsDistanceTracker(
+            initialTravelledMeters = state.travelledMeters,
+            initialRoutePoints = state.routePoints
         )
+    }
+
+    private fun promoteForegroundAndTrack(ringIfNeeded: Boolean) {
+        val current = session
+        val notifText = when {
+            current?.isRinging == true -> "Alarm ringing. Move 100 m to silence sound."
+            current?.mode == AlarmMode.SAVED_PLACE -> "Go to ${current.selectedPlaceName ?: "saved place"}."
+            else -> "Keep moving to finish remaining distance."
+        }
+        val notification = buildNotification(this, notifText)
 
         val hasFine = ContextCompat.checkSelfPermission(
             this,
@@ -169,12 +287,13 @@ class RingService : Service(), LocationListener {
             startForeground(NOTIF_ID, notification)
         }
 
-        if (ringIfNeeded && !prefs.getBoolean("counting", false)) {
+        if (ringIfNeeded && current?.isRinging == true) {
             alarmPlayer.start()
         }
 
-        if (canIncludeLocationFgs) {
-            startTracking()
+        if (canIncludeLocationFgs && !trackingActive) {
+            locationTracker.start()
+            trackingActive = true
         }
     }
 
@@ -194,109 +313,165 @@ class RingService : Service(), LocationListener {
         }
     }
 
-    private fun startTracking() {
-        if (locationTrackingStarted) return
-        val fineGranted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        val coarseGranted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!fineGranted && !coarseGranted) return
+    private fun onGpsPointReceived(point: GpsPoint) {
+        val current = session ?: return
+        val now = System.currentTimeMillis()
+        lastFixAtMs = now
+        lastGpsPoint = point
+        publishGpsStatus(GpsStatus.ACTIVE, point.accuracyMeters)
 
-        try {
-            val manager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            locationManager = manager
-            manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 2f, this)
-            locationTrackingStarted = true
-        } catch (_: SecurityException) {
-        } catch (_: Exception) {
-        }
-    }
-
-    override fun onLocationChanged(loc: Location) {
-        if (loc.hasAccuracy() && loc.accuracy > 35f) return
-
-        val settings = SettingsRepository(this).load()
-        if (settings.mode == AlarmMode.SAVED_PLACE) {
-            checkPlaces(loc)
-            return
-        }
-
-        val last = lastLocation
-        lastLocation = loc
-        if (last == null) return
-        val step = last.distanceTo(loc)
-        if (step < 3f || step > 60f) return
-
-        val walked = prefs.getFloat("walked", 0f) + step
-        prefs.edit().putFloat("walked", walked).apply()
-
-        val targetMeters = settings.targetKm * 1000f
-        if (walked >= targetMeters) {
-            finishAlarm()
-            return
-        }
-
-        val initialCleared = prefs.getBoolean("initial_100m_cleared", false)
-        val phaseStart = prefs.getFloat("phase_start_walked", 0f)
-        val remainingMeters = (targetMeters - walked).coerceAtLeast(0f)
-        val neededToSilence = if (!initialCleared) {
-            MOVE_START_METERS
+        val outcome = distanceTracker.processPoint(point, now)
+        var updated = if (outcome.accepted) {
+            current.copy(
+                travelledMeters = distanceTracker.travelledMeters,
+                routePoints = distanceTracker.routePoints
+            )
         } else {
-            minOf(50f, remainingMeters)
+            current
         }
-        val movedThisPhase = if (!initialCleared) walked else (walked - phaseStart)
 
-        if (alarmPlayer.isPlaying && movedThisPhase >= neededToSilence) {
-            alarmPlayer.stop()
-            val remainingKm = remainingMeters / 1000f
-            val minutes = remainingKm * settings.paceMode.minutesPerKm + settings.bufferMinutes
-            val deadline = System.currentTimeMillis() + (minutes * 60_000f).toLong()
+        if (updated.mode == AlarmMode.DISTANCE && updated.travelledMeters >= updated.targetMeters) {
+            session = updated
+            activeSessionRepo.save(updated)
+            completeSession(CompletionMethod.DISTANCE_GOAL)
+            return
+        }
+
+        if (updated.mode == AlarmMode.SAVED_PLACE &&
+            updated.selectedPlaceLat != null &&
+            updated.selectedPlaceLng != null
+        ) {
+            val dest = LatLng(updated.selectedPlaceLat, updated.selectedPlaceLng)
+            val arrival = arrivalDetector.evaluate(point, dest, now)
             prefs.edit()
-                .putBoolean("initial_100m_cleared", true)
-                .putBoolean("counting", true)
-                .putLong("deadline", deadline)
+                .putInt(KEY_ARRIVAL_CONSECUTIVE, arrival.consecutiveInsideCount)
+                .putFloat(KEY_DEST_DISTANCE_METERS, (arrival.distanceMeters ?: -1.0).toFloat())
                 .apply()
-            updateNotification("Sound paused. Complete remaining distance before deadline.")
-        }
-    }
 
-    private fun checkPlaces(loc: Location) {
-        val raw = prefs.getString("places", "") ?: ""
-        for (line in raw.split("\n")) {
-            val p = line.split("|")
-            if (p.size < 3) continue
-            val lat = p[1].toDoubleOrNull() ?: continue
-            val lng = p[2].toDoubleOrNull() ?: continue
-            val place = Location("saved").apply {
-                latitude = lat
-                longitude = lng
-            }
-            if (loc.distanceTo(place) <= PLACE_RADIUS_METERS) {
-                finishAlarm()
+            if (arrival.arrived) {
+                session = updated
+                activeSessionRepo.save(updated)
+                completeSession(CompletionMethod.PLACE_ARRIVAL)
                 return
             }
         }
+
+        if (DeadlineCalculator.shouldSilenceSound(updated)) {
+            alarmPlayer.stop()
+            val silenceStartMs = now
+            val provisionalEta = if (
+                updated.mode == AlarmMode.SAVED_PLACE &&
+                updated.selectedPlaceLat != null &&
+                updated.selectedPlaceLng != null
+            ) {
+                val straightMeters = GpsDistanceTracker.haversineMeters(
+                    point.latitude,
+                    point.longitude,
+                    updated.selectedPlaceLat,
+                    updated.selectedPlaceLng
+                )
+                RouteEtaResult(
+                    distanceMeters = straightMeters,
+                    durationMinutes = (straightMeters / 1000.0) * updated.paceMode.minutesPerKm,
+                    source = EtaSource.PACE_FALLBACK,
+                    isFallback = true
+                )
+            } else {
+                null
+            }
+            updated = DeadlineCalculator.onSoundSilenced(updated, silenceStartMs, routeEta = provisionalEta)
+            session = updated
+            activeSessionRepo.save(updated)
+            updateNotification("Sound paused. Complete goal before deadline.")
+
+            if (updated.mode == AlarmMode.SAVED_PLACE &&
+                updated.selectedPlaceLat != null &&
+                updated.selectedPlaceLng != null
+            ) {
+                val origin = LatLng(point.latitude, point.longitude)
+                val dest = LatLng(updated.selectedPlaceLat, updated.selectedPlaceLng)
+                val snapSessionId = updated.sessionId
+                val snapTimeouts = updated.timeoutsCount
+                serviceScope.launch {
+                    val routeEta = routeEtaProvider.estimateRemaining(
+                        origin = origin,
+                        destination = dest,
+                        remainingMeters = updated.remainingMeters,
+                        paceMode = updated.paceMode
+                    )
+                    val latest = session ?: return@launch
+                    if (latest.sessionId == snapSessionId &&
+                        latest.isCountingDown &&
+                        latest.timeoutsCount == snapTimeouts
+                    ) {
+                        val refined = DeadlineCalculator.onSoundSilenced(
+                            latest,
+                            silenceStartMs,
+                            routeEta = routeEta
+                        )
+                        session = refined
+                        activeSessionRepo.save(refined)
+                    }
+                }
+            }
+        } else if (outcome.accepted) {
+            session = updated
+            activeSessionRepo.save(updated)
+        }
     }
 
-    private fun finishAlarm() {
-        handler.removeCallbacks(deadlineCheck)
+    private fun completeSession(method: CompletionMethod) {
+        handler.removeCallbacks(ticker)
         alarmPlayer.stop()
-        locationManager?.removeUpdates(this)
-        locationTrackingStarted = false
+        locationTracker.stop()
+        trackingActive = false
+
+        val finished = session ?: activeSessionRepo.load()
+        if (finished != null) {
+            val targetLabel = if (finished.mode == AlarmMode.SAVED_PLACE) {
+                finished.selectedPlaceName ?: "Saved Place"
+            } else {
+                String.format(
+                    java.util.Locale.US,
+                    "%.2f km (%s)",
+                    finished.targetMeters / 1000.0,
+                    if (finished.paceMode.minutesPerKm == 6) "Run" else "Walk"
+                )
+            }
+            historyRepo.prepend(
+                SessionHistoryEntry(
+                    id = finished.sessionId,
+                    startedAtMs = finished.startedAtMs,
+                    endedAtMs = System.currentTimeMillis(),
+                    mode = finished.mode,
+                    targetLabel = targetLabel,
+                    targetMeters = finished.targetMeters,
+                    completedMeters = finished.travelledMeters,
+                    completionMethod = method,
+                    timeoutsCount = finished.timeoutsCount
+                )
+            )
+        }
+
+        session = null
+        activeSessionRepo.clear()
         prefs.edit()
-            .putBoolean(KEY_SESSION_ACTIVE, false)
-            .putBoolean("counting", false)
-            .putBoolean("initial_100m_cleared", false)
-            .putFloat("walked", 0f)
-            .putFloat("phase_start_walked", 0f)
+            .remove(KEY_GPS_STATUS)
+            .remove(KEY_GPS_ACCURACY)
+            .remove(KEY_ARRIVAL_CONSECUTIVE)
+            .remove(KEY_DEST_DISTANCE_METERS)
             .apply()
+
         WakeLockHolder.release()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun publishGpsStatus(status: GpsStatus, accuracyMeters: Float?) {
+        prefs.edit()
+            .putString(KEY_GPS_STATUS, status.name)
+            .putFloat(KEY_GPS_ACCURACY, accuracyMeters ?: -1f)
+            .apply()
     }
 
     private fun updateNotification(text: String) {
@@ -304,15 +479,11 @@ class RingService : Service(), LocationListener {
         nm.notify(NOTIF_ID, buildNotification(this, text))
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
-    override fun onProviderEnabled(p: String) {}
-    override fun onProviderDisabled(p: String) {}
-
     override fun onDestroy() {
-        handler.removeCallbacks(deadlineCheck)
-        locationManager?.removeUpdates(this)
-        locationTrackingStarted = false
+        handler.removeCallbacks(ticker)
+        serviceScope.cancel()
+        locationTracker.stop()
+        trackingActive = false
         alarmPlayer.stop()
         WakeLockHolder.release()
         super.onDestroy()
@@ -322,12 +493,16 @@ class RingService : Service(), LocationListener {
         const val ACTION_START = "com.vishwa.neverup.ACTION_START"
         const val ACTION_RESTORE = "com.vishwa.neverup.ACTION_RESTORE"
         const val ACTION_ATTACH_UI = "com.vishwa.neverup.ACTION_ATTACH_UI"
-        const val ACTION_STOP = "com.vishwa.neverup.ACTION_STOP"
-        const val KEY_SESSION_ACTIVE = "session_active"
+        const val ACTION_STOP_EMERGENCY = "com.vishwa.neverup.ACTION_STOP_EMERGENCY"
+
+        const val KEY_GPS_STATUS = "gps_status"
+        const val KEY_GPS_ACCURACY = "gps_accuracy"
+        const val KEY_ARRIVAL_CONSECUTIVE = "arrival_consecutive"
+        const val KEY_DEST_DISTANCE_METERS = "dest_distance_meters"
+
         const val CHANNEL_ID = "never_up_alarm_v2"
         const val NOTIF_ID = 42
-        const val MOVE_START_METERS = 100f
-        const val PLACE_RADIUS_METERS = 20f
+        private const val STALE_FIX_WARN_MS = 20_000L
 
         fun createChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

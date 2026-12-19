@@ -1,12 +1,8 @@
 package com.vishwa.neverup.ui
 
-import android.Manifest
 import android.app.AlertDialog
 import android.app.TimePickerDialog
-import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
@@ -16,7 +12,11 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.vishwa.neverup.R
 import com.vishwa.neverup.alarm.AlarmScheduler
+import com.vishwa.neverup.alarm.RingService
+import com.vishwa.neverup.data.ActiveSessionRepository
+import com.vishwa.neverup.data.SavedPlacesRepository
 import com.vishwa.neverup.data.SettingsRepository
 import com.vishwa.neverup.domain.AlarmMode
 import com.vishwa.neverup.domain.AlarmScheduleCalculator
@@ -27,18 +27,25 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-/** Home screen and alarm setup. */
+/** Home and Alarm Setup screen. */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var settingsRepo: SettingsRepository
+    private lateinit var placesRepo: SavedPlacesRepository
+    private lateinit var activeSessionRepo: ActiveSessionRepository
+
     private lateinit var statusCardTitle: TextView
     private lateinit var statusCardSummary: TextView
     private lateinit var readinessBanner: TextView
     private lateinit var toggleAlarmBtn: Button
+    private lateinit var resumeActiveBtn: Button
+    private lateinit var savedPlacesBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsRepo = SettingsRepository(this)
+        placesRepo = SavedPlacesRepository(this)
+        activeSessionRepo = ActiveSessionRepository(this)
 
         val scroll = ScrollView(this).apply { setBackgroundColor(UiHelpers.BG) }
         val root = LinearLayout(this).apply {
@@ -48,13 +55,13 @@ class MainActivity : AppCompatActivity() {
         }
         scroll.addView(root)
 
-        val title = UiHelpers.makeTitle(this, "Never Ever Give Up Alarm", 25f).apply {
+        val title = UiHelpers.makeTitle(this, getString(R.string.app_name), 24f).apply {
             gravity = Gravity.CENTER
         }
         root.addView(title)
 
         val card = UiHelpers.makeCard(this, UiHelpers.RED)
-        statusCardTitle = UiHelpers.makeTitle(this, "", 22f).apply { gravity = Gravity.CENTER }
+        statusCardTitle = UiHelpers.makeTitle(this, "", 21f).apply { gravity = Gravity.CENTER }
         statusCardSummary = UiHelpers.makeBody(this, "", UiHelpers.TEXT_SECONDARY, 15f).apply {
             gravity = Gravity.CENTER
         }
@@ -64,50 +71,76 @@ class MainActivity : AppCompatActivity() {
         card.addView(statusCardTitle)
         card.addView(statusCardSummary, UiHelpers.marginTop(this, 8))
         card.addView(readinessBanner, UiHelpers.marginTop(this, 8))
-        root.addView(card, UiHelpers.marginTop(this, 16))
+        root.addView(card, UiHelpers.marginTop(this, 14))
+
+        resumeActiveBtn = UiHelpers.makeButton(
+            this,
+            "Open Active Alarm Session",
+            UiHelpers.AMBER,
+            UiHelpers.AMBER
+        ) {
+            val restore = Intent(this, RingService::class.java).apply {
+                action = RingService.ACTION_RESTORE
+            }
+            try {
+                ContextCompat.startForegroundService(this, restore)
+            } catch (_: Exception) {
+            }
+            startActivity(Intent(this, RingActivity::class.java))
+        }
+        root.addView(resumeActiveBtn, UiHelpers.marginTop(this, 12))
 
         toggleAlarmBtn = UiHelpers.makeButton(this, "", UiHelpers.RED, UiHelpers.RED) {
             toggleAlarmEnabled()
         }
-        root.addView(toggleAlarmBtn, UiHelpers.marginTop(this, 16))
+        root.addView(toggleAlarmBtn, UiHelpers.marginTop(this, 14))
 
         root.addView(
             UiHelpers.makeButton(this, "Set Alarm Time") { pickTime() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Repeat Days") { chooseRepeatDays() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Stop Mode: Distance or Saved Place") { chooseMode() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Target Distance (1 to 10 km)") { chooseDistance() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Walk or Run Pace") { choosePace() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Post-100m Time Buffer (3 or 4 min)") { chooseBuffer() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
         )
+
+        savedPlacesBtn = UiHelpers.makeButton(this, "Saved Places (0 / 5)") {
+            startActivity(Intent(this, SavedPlacesActivity::class.java))
+        }
+        root.addView(savedPlacesBtn, UiHelpers.marginTop(this, 10))
+
         root.addView(
-            UiHelpers.makeButton(this, "Save Current Place (Quick)") { savePlaceLegacyQuick() },
-            UiHelpers.marginTop(this, 12)
-        )
-        root.addView(
-            UiHelpers.makeButton(this, "Clear Saved Places") { clearPlaces() },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.makeButton(this, "Session History") {
+                startActivity(Intent(this, HistoryActivity::class.java))
+            },
+            UiHelpers.marginTop(this, 10)
         )
         root.addView(
             UiHelpers.makeButton(this, "Permissions & Reliability Status") {
                 startActivity(Intent(this, PermissionsActivity::class.java))
             },
-            UiHelpers.marginTop(this, 12)
+            UiHelpers.marginTop(this, 10)
+        )
+
+        root.addView(
+            UiHelpers.makeBody(this, getString(R.string.safety_disclaimer), UiHelpers.TEXT_SECONDARY, 12f),
+            UiHelpers.marginTop(this, 14)
         )
 
         setContentView(scroll)
@@ -125,7 +158,7 @@ class MainActivity : AppCompatActivity() {
             if (result.scheduled && !result.exact) {
                 Toast.makeText(
                     this,
-                    "Scheduled without exact-alarm permission. Allow Exact Alarms in Permissions.",
+                    "Scheduled without Exact Alarm permission. Check Permissions & Reliability.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -137,6 +170,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleAlarmEnabled() {
         val current = settingsRepo.load()
+        if (!current.enabled && current.mode == AlarmMode.SAVED_PLACE && placesRepo.list().isEmpty()) {
+            Toast.makeText(
+                this,
+                "Save at least one place first, or switch to Distance mode.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         saveAndReschedule(current.copy(enabled = !current.enabled))
     }
 
@@ -192,6 +232,9 @@ class MainActivity : AppCompatActivity() {
                 val mode = if (which == 0) AlarmMode.DISTANCE else AlarmMode.SAVED_PLACE
                 saveAndReschedule(current.copy(mode = mode))
                 dialog.dismiss()
+                if (mode == AlarmMode.SAVED_PLACE && placesRepo.list().isEmpty()) {
+                    startActivity(Intent(this, SavedPlacesActivity::class.java))
+                }
             }
             .show()
     }
@@ -235,42 +278,11 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun savePlaceLegacyQuick() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            Toast.makeText(this, "Grant location permission in Permissions & Reliability first.", Toast.LENGTH_LONG).show()
-            return
-        }
-        val prefs = getSharedPreferences(SettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString("places", "") ?: ""
-        val count = raw.split("\n").count { it.isNotBlank() }
-        if (count >= 5) {
-            Toast.makeText(this, "5 places saved. Clear them first.", Toast.LENGTH_LONG).show()
-            return
-        }
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        if (loc == null) {
-            Toast.makeText(this, "No cached GPS fix yet (full active fix + map picker coming in Milestone 5).", Toast.LENGTH_LONG).show()
-            return
-        }
-        val newLine = "Place ${count + 1}|${loc.latitude}|${loc.longitude}"
-        val all = if (raw.isBlank()) newLine else "$raw\n$newLine"
-        prefs.edit().putString("places", all).apply()
-        Toast.makeText(this, "Place saved", Toast.LENGTH_SHORT).show()
-        refresh()
-    }
-
-    private fun clearPlaces() {
-        getSharedPreferences(SettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putString("places", "").apply()
-        refresh()
-    }
-
     private fun refresh() {
         val s = settingsRepo.load()
+        val places = placesRepo.list()
+        val selectedPlace = placesRepo.getById(s.selectedPlaceId) ?: places.firstOrNull()
+
         val timeText = String.format(Locale.US, "%02d:%02d", s.hour, s.minute)
         val repeatText = AlarmScheduleCalculator.formatRepeatDays(s.repeatDays)
 
@@ -290,15 +302,21 @@ class MainActivity : AppCompatActivity() {
             toggleAlarmBtn.text = "Turn Alarm ON"
         }
 
-        val prefs = getSharedPreferences(SettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
-        val placeCount = (prefs.getString("places", "") ?: "").split("\n").count { it.isNotBlank() }
         val modeDetails = if (s.mode == AlarmMode.DISTANCE) {
             val fallbackMins = s.targetKm * s.paceMode.minutesPerKm + s.bufferMinutes
-            "Goal: ${s.targetKm}.00 km • ${s.paceMode.label} • +${s.bufferMinutes} min buffer (~$fallbackMins min max)"
+            "Goal: ${s.targetKm}.00 km • ${s.paceMode.label} • +${s.bufferMinutes} min buffer (~$fallbackMins min)"
         } else {
-            "Goal: Reach a saved place ($placeCount saved) • +${s.bufferMinutes} min buffer"
+            val placeText = selectedPlace?.name ?: "None selected"
+            "Goal: Reach '$placeText' (within 20 m) • +${s.bufferMinutes} min buffer"
         }
         statusCardSummary.text = "${statusCardSummary.text}\n$modeDetails"
+
+        savedPlacesBtn.text = "Saved Places (${places.size} / ${SavedPlacesRepository.MAX_PLACES})"
+        resumeActiveBtn.visibility = if (activeSessionRepo.load() != null) {
+            android.view.View.VISIBLE
+        } else {
+            android.view.View.GONE
+        }
 
         val ready = PermissionsActivity.areCorePermissionsReady(this)
         if (ready) {

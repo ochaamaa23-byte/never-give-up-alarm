@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.vishwa.neverup.data.ActiveSessionRepository
 import com.vishwa.neverup.data.SettingsRepository
 
 /** Restores scheduled daily alarms and interrupted active sessions across reboot and time changes. */
@@ -20,9 +21,8 @@ class BootReceiver : BroadcastReceiver() {
             AlarmScheduler.scheduleNext(appContext, settings)
         }
 
-        val alarmPrefs = appContext.getSharedPreferences(SettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
-        val sessionActive = alarmPrefs.getBoolean(RingService.KEY_SESSION_ACTIVE, false)
-        if (sessionActive) {
+        val activeSession = ActiveSessionRepository(appContext).load()
+        if (activeSession != null) {
             WakeLockHolder.acquire(appContext, 60_000L)
             val resumeIntent = Intent(appContext, RingService::class.java).apply {
                 this.action = RingService.ACTION_RESTORE
