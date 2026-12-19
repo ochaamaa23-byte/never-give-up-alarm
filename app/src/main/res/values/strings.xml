@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Never Ever Give Up Alarm</string>
+    <string name="safety_disclaimer">Stop and use Emergency if you feel unwell, injured, or unsafe. This app is not a medical service.</string>
+    <string name="osm_attribution">© OpenStreetMap contributors</string>
+</resources>

@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "NeverEverGiveUp"
+rootProject.name = "never-give-up-alarm"
 include(":app")

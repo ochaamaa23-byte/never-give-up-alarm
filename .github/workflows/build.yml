@@ -1,4 +1,3 @@
-
 name: Android CI
 
 on:
@@ -29,7 +28,6 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: 14742923
-      
 
       - name: Install Android SDK 34
         run: |
@@ -40,11 +38,34 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build APK
+      - name: Run unit tests
+        run: gradle testDebugUnitTest
+
+      - name: Run Android Lint
+        run: gradle lintDebug
+
+      - name: Build Debug APK
         run: gradle assembleDebug
 
-      - name: Upload APK
+      - name: Verify Debug APK
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          ls -lh "$APK_PATH"
+
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: Never-Ever-Give-Up-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: Never-Ever-Give-Up-Alarm-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Test and Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-lint-reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+          if-no-files-found: ignore
