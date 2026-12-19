@@ -321,7 +321,7 @@ class RingService : Service() {
         publishGpsStatus(GpsStatus.ACTIVE, point.accuracyMeters)
 
         val outcome = distanceTracker.processPoint(point, now)
-        var updated = if (outcome.accepted) {
+        val baseState = if (outcome.accepted) {
             current.copy(
                 travelledMeters = distanceTracker.travelledMeters,
                 routePoints = distanceTracker.routePoints
@@ -330,74 +330,74 @@ class RingService : Service() {
             current
         }
 
-        if (updated.mode == AlarmMode.DISTANCE && updated.travelledMeters >= updated.targetMeters) {
-            session = updated
-            activeSessionRepo.save(updated)
+        if (baseState.mode == AlarmMode.DISTANCE && baseState.travelledMeters >= baseState.targetMeters) {
+            session = baseState
+            activeSessionRepo.save(baseState)
             completeSession(CompletionMethod.DISTANCE_GOAL)
             return
         }
 
-        if (updated.mode == AlarmMode.SAVED_PLACE &&
-            updated.selectedPlaceLat != null &&
-            updated.selectedPlaceLng != null
-        ) {
-            val dest = LatLng(updated.selectedPlaceLat, updated.selectedPlaceLng)
-            val arrival = arrivalDetector.evaluate(point, dest, now)
+        val destLat = baseState.selectedPlaceLat
+        val destLng = baseState.selectedPlaceLng
+        val destination = if (baseState.mode == AlarmMode.SAVED_PLACE && destLat != null && destLng != null) {
+            LatLng(destLat, destLng)
+        } else {
+            null
+        }
+
+        if (destination != null) {
+            val arrival = arrivalDetector.evaluate(point, destination, now)
             prefs.edit()
                 .putInt(KEY_ARRIVAL_CONSECUTIVE, arrival.consecutiveInsideCount)
                 .putFloat(KEY_DEST_DISTANCE_METERS, (arrival.distanceMeters ?: -1.0).toFloat())
                 .apply()
 
             if (arrival.arrived) {
-                session = updated
-                activeSessionRepo.save(updated)
+                session = baseState
+                activeSessionRepo.save(baseState)
                 completeSession(CompletionMethod.PLACE_ARRIVAL)
                 return
             }
         }
 
-        if (DeadlineCalculator.shouldSilenceSound(updated)) {
+        if (DeadlineCalculator.shouldSilenceSound(baseState)) {
             alarmPlayer.stop()
             val silenceStartMs = now
-            val provisionalEta = if (
-                updated.mode == AlarmMode.SAVED_PLACE &&
-                updated.selectedPlaceLat != null &&
-                updated.selectedPlaceLng != null
-            ) {
+            val provisionalEta = if (destination != null) {
                 val straightMeters = GpsDistanceTracker.haversineMeters(
                     point.latitude,
                     point.longitude,
-                    updated.selectedPlaceLat,
-                    updated.selectedPlaceLng
+                    destination.latitude,
+                    destination.longitude
                 )
                 RouteEtaResult(
                     distanceMeters = straightMeters,
-                    durationMinutes = (straightMeters / 1000.0) * updated.paceMode.minutesPerKm,
+                    durationMinutes = (straightMeters / 1000.0) * baseState.paceMode.minutesPerKm,
                     source = EtaSource.PACE_FALLBACK,
                     isFallback = true
                 )
             } else {
                 null
             }
-            updated = DeadlineCalculator.onSoundSilenced(updated, silenceStartMs, routeEta = provisionalEta)
-            session = updated
-            activeSessionRepo.save(updated)
+            val silencedState = DeadlineCalculator.onSoundSilenced(
+                baseState,
+                silenceStartMs,
+                routeEta = provisionalEta
+            )
+            session = silencedState
+            activeSessionRepo.save(silencedState)
             updateNotification("Sound paused. Complete goal before deadline.")
 
-            if (updated.mode == AlarmMode.SAVED_PLACE &&
-                updated.selectedPlaceLat != null &&
-                updated.selectedPlaceLng != null
-            ) {
+            if (destination != null) {
                 val origin = LatLng(point.latitude, point.longitude)
-                val dest = LatLng(updated.selectedPlaceLat, updated.selectedPlaceLng)
-                val snapSessionId = updated.sessionId
-                val snapTimeouts = updated.timeoutsCount
+                val snapSessionId = silencedState.sessionId
+                val snapTimeouts = silencedState.timeoutsCount
                 serviceScope.launch {
                     val routeEta = routeEtaProvider.estimateRemaining(
                         origin = origin,
-                        destination = dest,
-                        remainingMeters = updated.remainingMeters,
-                        paceMode = updated.paceMode
+                        destination = destination,
+                        remainingMeters = silencedState.remainingMeters,
+                        paceMode = silencedState.paceMode
                     )
                     val latest = session ?: return@launch
                     if (latest.sessionId == snapSessionId &&
@@ -415,8 +415,8 @@ class RingService : Service() {
                 }
             }
         } else if (outcome.accepted) {
-            session = updated
-            activeSessionRepo.save(updated)
+            session = baseState
+            activeSessionRepo.save(baseState)
         }
     }
 
